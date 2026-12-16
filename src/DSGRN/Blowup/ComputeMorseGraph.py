@@ -6,6 +6,7 @@ import pychomp
 import numpy as np
 
 from .ConleyIndices import _cubical_indices
+from .FlowGrading import _flow_grading
 from .MorseGraph import _morse_graph_from_indices
 
 
@@ -88,8 +89,18 @@ def ConleyMorseGraph(parameter=None, labelling=None, num_thresholds=None, prune_
     # Compute the multivalued map (state transition graph)
     stg = DSGRN.Blowup.CubicalBlowupGraph(parameter=parameter, labelling=labelling,
                                         num_thresholds=num_thresholds, level=level, legacy=legacy)
-    # Compute the flow graded complex
-    (scc_dag, graded_complex) = pychomp.FlowGradedComplex(stg.complex(), stg.adjacencies())
+    morse_graph, graded_complex = ConleyMorseGraphFromSTG(stg, prune_grad=prune_grad)
+    return morse_graph, stg, graded_complex
+
+
+def ConleyMorseGraphFromSTG(stg, prune_grad=True):
+    """Return the Morse graph and flow grading for an existing blowup graph.
+
+    The graph must have one vertex per top cell on its padded cubical grid.
+    For a union of transitions on the same grid, pass prune_grad=False.
+    A shared parameter face has no single labelling for the gradient test.
+    """
+    scc_dag, graded_complex = _flow_grading(stg.complex(), stg.digraph.adjacencies)
     indices = _conley_indices(graded_complex)
     morse_graph = _morse_graph_from_indices(stg, scc_dag, graded_complex, indices, prune_grad)
-    return morse_graph, stg, graded_complex
+    return morse_graph, graded_complex

@@ -9,6 +9,13 @@ import pychomp
 import itertools
 from operator import index as _index
 
+from .RookField import _packed_map
+
+
+# Tiny grids cost less to visit directly than to initialize the NumPy tables.
+_MIN_PACKED_CELLS = 64
+
+
 class CubicalBlowupGraph:
     """State transition graph on the top cells of the blowup complex.
 
@@ -100,6 +107,7 @@ class CubicalBlowupGraph:
         self._wall_mask_cache = {}
         self._rook_cache = {}
         self._gradient_cache = {}
+        self._packed_gradients = None
         self._opaque_cache = {}
         self._equilibrium_cache = {}
         self._reg_map_cache = {}
@@ -289,7 +297,10 @@ class CubicalBlowupGraph:
         """Return the list of gradient directions of cc_cell"""
         cached = self._gradient_cache.get(cc_cell)
         if cached is None:
-            gradient, _ = self._direction_masks(cc_cell)
+            if self._packed_gradients is None or self.cubical_complex.rightfringe(cc_cell):
+                gradient, _ = self._direction_masks(cc_cell)
+            else:
+                gradient = int(self._packed_gradients[cc_cell])
             cached = [n for n in range(self.dim) if gradient & (1 << n)]
             self._gradient_cache[cc_cell] = cached
         return cached
@@ -370,10 +381,21 @@ class CubicalBlowupGraph:
         # Get the interior (non-boundary) inessential directions
         inessential = self.inessential_directions(cc_cell)
         iness_inter = [n for n in inessential if coords[n] > 0 and coords[n] < self.limits[n]]
-        # Targets range over J_i(xi); the superseded definition used all directions
-        targets = range(self.dim) if self.legacy else inessential
-        # Get active regulation map of cc_cell
-        active_reg_map = {n: k for n in iness_inter for k in targets if self.active_regulation(cc_cell, n, k)}
+        # Compare all targets at once. A change in either sign mask
+        # detects a change between -1, 0 and +1. The previous comprehension
+        # retained the last (highest numbered) target for each regulator.
+        targets = self.top_shape
+        if not self.legacy:
+            targets ^= self.cubical_complex.cell_shape(cc_cell)
+        active_reg_map = {}
+        for n in iness_inter:
+            changed = 0
+            for a, b in self.adjacent_top_cells(cc_cell, n):
+                neg_a, pos_a = self._rook_masks(cc_cell, a)
+                neg_b, pos_b = self._rook_masks(cc_cell, b)
+                changed |= (neg_a ^ neg_b) | (pos_a ^ pos_b)
+            if changed & targets:
+                active_reg_map[n] = (changed & targets).bit_length() - 1
         return active_reg_map
 
     def flow_direction_top_cell(self, cc_face, cc_coface, cc_top_cell):
@@ -914,6 +936,12 @@ class CubicalBlowupGraph:
             return
         # Use the definitions as stated unless legacy semantics were requested
         if not self.legacy:
+            # Two bits per axis must fit a uint32. Keep the scalar rule
+            # checks for strict validation and subclasses overriding the rules.
+            if (type(self) is CubicalBlowupGraph and not self.strict_intersection and self.dim <= 16
+                    and self.blowup_complex.size(self.dim) >= _MIN_PACKED_CELLS):
+                _packed_map(self)
+                return
             self.compute_paper_multivalued_map()
             return
         # Add edges corresponding to level 1 (multivalued map F_1)
