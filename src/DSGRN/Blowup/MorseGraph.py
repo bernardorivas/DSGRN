@@ -5,7 +5,12 @@ import pychomp
 from collections import defaultdict
 
 def MorseGraph(stg, scc_dag, graded_complex, connection_matrix, prune_grad=True):
-    """Construct the Morse graph"""
+    """Construct the Morse graph from a PyCHomP connection matrix."""
+    return _morse_graph_from_indices(stg, scc_dag, graded_complex, connection_matrix.count(), prune_grad)
+
+
+def _morse_graph_from_indices(stg, scc_dag, graded_complex, conley_indices, prune_grad):
+    """Use the SCC reachability order for arrows and the Conley ranks for labels."""
 
     def nontrivial_scc(v):
         """Check if the SCC with grading v is nontrivial"""
@@ -45,8 +50,7 @@ def MorseGraph(stg, scc_dag, graded_complex, connection_matrix, prune_grad=True)
 
     def vertex_label(v):
         """Vertex label for Morse graph"""
-        # return str(vertex_indices[v]) + " : " + str(tuple(conley_indices[v]))
-        return [vertex_indices[v], num_cells[v], tuple(conley_indices[v])]
+        return [vertex_indices[v], num_cells[v], tuple(conley_indices.get(v, zero_index))]
 
     # Get the grading value for fringe cells
     fringe_node_grade = graded_complex.value(stg.complex().size() - 1)
@@ -59,14 +63,9 @@ def MorseGraph(stg, scc_dag, graded_complex, connection_matrix, prune_grad=True)
         grading_cells[val].add(cell)
     # Get the cell complex dimension
     dim = graded_complex.complex().dimension()
-    # Get the nontrivial Conley indices
-    conley_indices = connection_matrix.count()
+    zero_index = (0,) * (dim + 1)
     # Get the Morse graph vertices
     morse_graph_verts = set([v for v in scc_dag.vertices() if nontrivial_scc(v)])
-    # Update conley_indices with the trivial Conley indices
-    for v in morse_graph_verts:
-        if v not in conley_indices:
-            conley_indices[v] = [0] * (dim + 1)
     # Get strict descendants of Morse graph vertices
     descendant_lists = {}
     for v in morse_graph_verts:
@@ -84,8 +83,9 @@ def MorseGraph(stg, scc_dag, graded_complex, connection_matrix, prune_grad=True)
     sorted_vertices.sort(key=lambda v: morse_graph_vert_ranks[v])
     # Make an indexing of the Morse graph vertices
     vertex_indices = {v: k for k, v in enumerate(sorted_vertices)}
-    # Get the number of top dimensinal cells for each Morse graph vertex
-    num_cells = {v: graded_complex.count()[v][-1] for v in sorted_vertices}
+    # The STG vertices grouped above are precisely the top cells. Calling
+    # graded_complex.count() here would rescan every dimension for each vertex.
+    num_cells = {v: len(grading_cells[v]) for v in sorted_vertices}
     # Define the Morse graph
     morse_graph = pychomp.DirectedAcyclicGraph()
     # Add vertices and edges

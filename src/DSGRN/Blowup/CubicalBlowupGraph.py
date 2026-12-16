@@ -7,6 +7,7 @@
 import DSGRN
 import pychomp
 import itertools
+from operator import index as _index
 
 class CubicalBlowupGraph:
     """State transition graph on the top cells of the blowup complex.
@@ -34,24 +35,13 @@ class CubicalBlowupGraph:
             raise ValueError('Only parameter or labelling and num_thresholds should be provided.')
         # Extract info from parameter
         if parameter:
-            # Get the parameter index in the original parameter graph
-            original_par_graph = DSGRN.ParameterGraph(parameter.network())
-            par_index = original_par_graph.index(parameter)
-            # Redefine network without self edges blowup
-            net_spec = parameter.network().specification()
-            network = DSGRN.Network(net_spec, edge_blowup='none')
-            # Get the parameter in the new parameter graph
-            parameter_graph = DSGRN.ParameterGraph(network)
-            parameter = parameter_graph.parameter(par_index)
-            # # Set network and parameter
-            # self.parameter = parameter
-            # self.network = network
-            # # Parameter labelling
-            # self.labelling = self.parameter.labelling()
-            # # Space dimension
-            # self.dim = self.network.size()
-            # # Number of thresholds (same as number of out edges)
-            # self.num_thresholds = [len(self.network.outputs(n)) for n in range(self.dim)]
+            # The blowup uses the ordinary box labels. Self-edge expansion
+            # preserves the logic bits and threshold orders. Reusing them
+            # avoids reconstructing two parameter graphs on each call.
+            network = parameter.network()
+            if network.pos_edge_blowup() or network.neg_edge_blowup():
+                network = DSGRN.Network(network.specification(), edge_blowup='none')
+                parameter = DSGRN.Parameter(parameter.logic(), parameter.order(), network)
             # Get parameter labelling
             labelling = parameter.labelling()
             # Number of thresholds (same as number of out edges, except that a node
@@ -107,7 +97,8 @@ class CubicalBlowupGraph:
         # recomputed many times while the multivalued map is assembled.
         self._top_star_cache = {}
         self._star_cache = {}
-        self._rook_component_cache = {}
+        self._wall_mask_cache = {}
+        self._rook_cache = {}
         self._gradient_cache = {}
         self._opaque_cache = {}
         self._equilibrium_cache = {}
@@ -149,11 +140,8 @@ class CubicalBlowupGraph:
         cell_coords = self.blowup_complex.coordinates(cell)
         # Get cubical complex cell coordinates in the cubical complex
         cc_cell_coords = [k // 2 for k in cell_coords]
-        # Get shape bit vector of the cubical complex cell
-        cc_cell_shape_vec = [k % 2 for k in cell_coords]
-        # Get the integer shape value corresponding to the bit vector
-        bit_str = ''.join(str(b) for b in reversed(cc_cell_shape_vec))
-        cc_cell_shape = int(bit_str, 2)
+        # The odd coordinates give the directions of positive extent.
+        cc_cell_shape = sum((k & 1) << n for n, k in enumerate(cell_coords))
         # Get the cubical complex cell index in the cubical complex
         cc_cell = self.cubical_complex.cell_index(cc_cell_coords, cc_cell_shape)
         return cc_cell
@@ -225,85 +213,95 @@ class CubicalBlowupGraph:
                          if top_cell + self.jump[n] in cell_top_star]
         return adj_top_pairs
 
+    def _wall_mask(self, cc_top_cell):
+        """Return the packed exit bits for a top cell of the padded complex."""
+        mask = self._wall_mask_cache.get(cc_top_cell)
+        if mask is None:
+            # Only ordinary boxes have entries in labelling. All walls of a
+            # fringe box are absorbing, so every exit bit is set there.
+            coords = self.cubical_complex.coordinates(cc_top_cell)
+            if any(c == limit for c, limit in zip(coords, self.limits)):
+                mask = (1 << (2 * self.dim)) - 1
+            else:
+                index = sum(c * stride for c, stride in zip(coords, self.pv))
+                mask = _index(self.labelling[index])
+            self._wall_mask_cache[cc_top_cell] = mask
+        return mask
+
     def wall_label(self, cc_top_cell, n, side):
-        """Return the wall labeling at the given n-wall of the cubical
-        complex. The n-wall is represented by a top cell, the wall
-        normal (inessential) direction n, and the side of the cell
-        containing the wall, where -1 means left n-wall and 1 means
-        right n-wall.
-        """
-        # Get the coordinates of the top cell in the cubical complex
-        cc_cell_coords = self.cubical_complex.coordinates(cc_top_cell)
-        # Consider all walls of fringe layer cells absorbing
-        if any(cc_cell_coords[k] == self.limits[k] for k in range(self.dim)):
-            return side
-        # The cubical complex cell indexing is not compatible with the labeling
-        # indexing due to the extra fringe layer and to the fact that the cubical
-        # complex indexes all cells (while labeling indexes only top cells). So we
-        # need to compute the labeling index of the top cell.
-        label_index = sum(c * self.pv[k] for k, c in enumerate(cc_cell_coords))
-        label_bit_mask = 1 << (n + (self.dim if side == 1 else 0))
-        # Return side if wall is absorbing
-        if self.labelling[label_index] & label_bit_mask:
-            return side
-        return -side
+        """Return the label of the left (-1) or right (+1) n-wall."""
+        bit = 1 << (n + (self.dim if side == 1 else 0))
+        return side if self._wall_mask(cc_top_cell) & bit else -side
+
+    def _rook_masks(self, cc_cell, cc_top_cell):
+        """Bit sets of negative and positive rook components for an incident pair."""
+        key = (cc_cell, cc_top_cell)
+        cached = self._rook_cache.get(key)
+        if cached is not None:
+            return cached
+
+        exits = self._wall_mask(cc_top_cell)
+        left, right = exits & self.top_shape, exits >> self.dim
+        tangent = self.cubical_complex.cell_shape(cc_cell)
+        normal = self.top_shape ^ tangent
+        coords = self.cubical_complex.coordinates(cc_cell)
+        top = self.cubical_complex.coordinates(cc_top_cell)
+        # In a normal direction the face is on exactly one wall. A left
+        # exit or a right entrance gives -1; the other choices give +1.
+        on_right = sum(1 << n for n in range(self.dim) if coords[n] != top[n])
+        negative = normal & ((left & ~on_right) | (~right & on_right))
+        positive = normal ^ negative
+        # In a tangent direction, both wall signs must agree. If neither
+        # or both walls are exits the component is zero (neither mask).
+        negative |= tangent & left & ~right
+        positive |= tangent & right & ~left
+        self._rook_cache[key] = (negative, positive)
+        return negative, positive
 
     def rook_field_component(self, cc_cell, cc_top_cell, n):
         """Return the n-th component of the rook field of cc_cell with respect to cc_top_cell"""
-        key = (cc_cell, cc_top_cell, n)
-        cached = self._rook_component_cache.get(key)
-        if cached is not None:
-            return cached
-        value = self._rook_field_component(cc_cell, cc_top_cell, n)
-        self._rook_component_cache[key] = value
-        return value
-
-    def _rook_field_component(self, cc_cell, cc_top_cell, n):
-        cell_inessential = self.inessential_directions(cc_cell)
-        if n in cell_inessential:
-            cell_coords = self.cubical_complex.coordinates(cc_cell)
-            top_cell_coords = self.cubical_complex.coordinates(cc_top_cell)
-            side = -1 if cell_coords[n] == top_cell_coords[n] else 1
-            return self.wall_label(cc_top_cell, n, side)
-        left_wall_label = self.wall_label(cc_top_cell, n, -1)
-        right_wall_label = self.wall_label(cc_top_cell, n, 1)
-        return left_wall_label if left_wall_label == right_wall_label else 0
+        negative, positive = self._rook_masks(cc_cell, cc_top_cell)
+        bit = 1 << n
+        return -1 if negative & bit else 1 if positive & bit else 0
 
     def rook_field(self, cc_cell, cc_top_cell):
         """Return the rook field of cc_cell with respect to cc_top_cell"""
-        return [self.rook_field_component(cc_cell, cc_top_cell, n) for n in range(self.dim)]
+        negative, positive = self._rook_masks(cc_cell, cc_top_cell)
+        return [((positive >> n) & 1) - ((negative >> n) & 1) for n in range(self.dim)]
+
+    def _direction_masks(self, cc_cell):
+        """Intersect incident signs for every direction at once."""
+        top_cells = self.top_star(cc_cell)
+        if not top_cells:
+            return 0, 0
+        all_negative = all_positive = nonzero = self.top_shape
+        for top in top_cells:
+            negative, positive = self._rook_masks(cc_cell, top)
+            all_negative &= negative
+            all_positive &= positive
+            nonzero &= negative | positive
+        # Gradient means a constant nonzero sign. Opaque means both signs
+        # occur and no incident component is zero.
+        gradient = all_negative | all_positive
+        return gradient, nonzero & ~gradient
 
     def gradient_directions(self, cc_cell):
         """Return the list of gradient directions of cc_cell"""
         cached = self._gradient_cache.get(cc_cell)
-        if cached is not None:
-            return cached
-        cached = self._gradient_directions(cc_cell)
-        self._gradient_cache[cc_cell] = cached
+        if cached is None:
+            gradient, _ = self._direction_masks(cc_cell)
+            cached = [n for n in range(self.dim) if gradient & (1 << n)]
+            self._gradient_cache[cc_cell] = cached
         return cached
-
-    def _gradient_directions(self, cc_cell):
-        # Get the top star of cc_cell
-        cell_top_star = self.top_star(cc_cell)
-        # Get rook field of cc_cell with respect to top cells in the top star
-        rook_top_star = [self.rook_field(cc_cell, cc_top_cell) for cc_top_cell in cell_top_star]
-        return [n for n, rook in enumerate(zip(*rook_top_star)) if set(rook) == {-1} or set(rook) == {1}]
 
     def opaque_directions(self, cc_cell):
         """Return the list of opaque directions of cc_cell"""
         cached = self._opaque_cache.get(cc_cell)
-        if cached is not None:
-            return cached
-        cached = self._opaque_directions(cc_cell)
-        self._opaque_cache[cc_cell] = cached
+        if cached is None:
+            _, opaque = self._direction_masks(cc_cell)
+            cached = [n for n in range(self.dim) if opaque & (1 << n)]
+            self._opaque_cache[cc_cell] = cached
         return cached
-
-    def _opaque_directions(self, cc_cell):
-        # Get the top star of cc_cell
-        cell_top_star = self.top_star(cc_cell)
-        # Get rook field of cc_cell with respect to top cells in the top star
-        rook_top_star = [self.rook_field(cc_cell, cc_top_cell) for cc_top_cell in cell_top_star]
-        return [n for n, rook in enumerate(zip(*rook_top_star)) if set(rook) == {-1, 1}]
 
     def equilibrium_cell(self, cc_cell):
         """Return True if cc_cell is equilibrium cell and False otherwise"""
@@ -315,18 +313,7 @@ class CubicalBlowupGraph:
         return cached
 
     def _equilibrium_cell(self, cc_cell):
-        # Fringe cells are not equilibrium cells
-        if self.cubical_complex.rightfringe(cc_cell):
-            return False
-        # Get the top star of cc_cell
-        cell_top_star = self.top_star(cc_cell)
-        for n in range(self.dim):
-            # Get the values of the n-th component of the rook field for top cells in the top star
-            rook_values = set([self.rook_field_component(cc_cell, cc_top_cell, n) for cc_top_cell in cell_top_star])
-            # Check if n is a gradient direction
-            if rook_values == {-1} or rook_values == {1}:
-                return False
-        return True
+        return not self.cubical_complex.rightfringe(cc_cell) and not self.gradient_directions(cc_cell)
 
     def equilibrium_cells(self):
         """Return the list of equilibrium cells"""
@@ -442,9 +429,23 @@ class CubicalBlowupGraph:
         else:
             cc_face, cc_coface = cc_cell2, cc_cell1
             face_sign = -1
-        # Get flow directions with respect to cells in the top star
-        flow_data = [self.flow_direction_top_cell(cc_face, cc_coface, cc_top_cell) for cc_top_cell in
-                     self.cubical_complex.topstar(cc_coface) if not self.cubical_complex.rightfringe(cc_top_cell)]
+        top_cells = self.top_star(cc_coface)
+        # Parallel neighbors differ along one axis. Every incident top cell
+        # agrees with the coface along that axis, so they see the same side.
+        extension = self.cubical_complex.cell_shape(cc_face) ^ self.cubical_complex.cell_shape(cc_coface)
+        if top_cells and extension and not (extension & (extension - 1)):
+            n = extension.bit_length() - 1
+            face_coord = self.cubical_complex.coordinates(cc_face)[n]
+            coface_coord = self.cubical_complex.coordinates(cc_coface)[n]
+            side = -1 if face_coord == coface_coord else 1
+            bit = extension if side == -1 else extension << self.dim
+            first = self._wall_mask(top_cells[0]) & bit
+            for top in top_cells[1:]:
+                if self._wall_mask(top) & bit != first:
+                    return 0
+            return -face_sign if first else face_sign
+        # General face relations can have several extension directions.
+        flow_data = [self.flow_direction_top_cell(cc_face, cc_coface, top) for top in top_cells]
         # cc_face is an exit face of cc_coface
         if all(k == -1 for k in flow_data):
             return -face_sign
@@ -857,21 +858,24 @@ class CubicalBlowupGraph:
         """
         use_decision_wall = self.level > 1
         use_cycles = self.level > 2
+        # Each top cell is visited as the right neighbor of several cells.
+        # Map its coordinates once. Missing entries denote the fringe, whose
+        # only transitions here are outgoing (including to other fringe cells).
+        cubical = {cell: self.blowup2cubical(cell) for cell in self.blowup_complex(self.dim)
+                   if not self.blowup_complex.rightfringe(cell)}
         for cell1 in self.blowup_complex(self.dim):
-            cc_cell1 = self.blowup2cubical(cell1)
+            cc_cell1 = cubical.get(cell1)
             # Condition 1.1: the self edge survives only at equilibrium cells
-            if self.self_edges and self.equilibrium_cell(cc_cell1):
+            if self.self_edges and cc_cell1 is not None and self.equilibrium_cell(cc_cell1):
                 self.digraph.add_edge(cell1, cell1)
             for cell2 in self.parallel_neighbors(cell1):
-                fringe1 = self.blowup_complex.rightfringe(cell1)
-                fringe2 = self.blowup_complex.rightfringe(cell2)
-                if fringe1:
+                cc_cell2 = cubical.get(cell2)
+                if cc_cell1 is None:
                     self.digraph.add_edge(cell1, cell2)
-                if fringe2:
+                if cc_cell2 is None:
                     self.digraph.add_edge(cell2, cell1)
-                if fringe1 or fringe2:
+                if cc_cell1 is None or cc_cell2 is None:
                     continue
-                cc_cell2 = self.blowup2cubical(cell2)
                 flow = self.flow_direction(cc_cell1, cc_cell2)
                 verdicts = [flow]
                 # Condition 2.1 applies only to pairs of D(Phi), and every
