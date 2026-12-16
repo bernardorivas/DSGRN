@@ -7,7 +7,7 @@ import numpy as np
 
 from .ConleyIndices import _cubical_indices
 from .FlowGrading import _flow_grading
-from .MorseGraph import _morse_graph_from_indices
+from .MorseGraph import _morse_graph_from_indices, _morse_sets_from_indices
 
 
 # Cap the grade table and temporary top row. Larger grids retain PyCHomP's
@@ -93,6 +93,12 @@ def ConleyMorseGraph(parameter=None, labelling=None, num_thresholds=None, prune_
     return morse_graph, stg, graded_complex
 
 
+def _flow_indices(stg):
+    """Grade the supplied transitions once and compute their Conley ranks."""
+    dag, grading = _flow_grading(stg.complex(), stg.digraph.adjacencies)
+    return dag, grading, _conley_indices(grading)
+
+
 def ConleyMorseGraphFromSTG(stg, prune_grad=True):
     """Return the Morse graph and flow grading for an existing blowup graph.
 
@@ -100,7 +106,21 @@ def ConleyMorseGraphFromSTG(stg, prune_grad=True):
     For a union of transitions on the same grid, pass prune_grad=False.
     A shared parameter face has no single labelling for the gradient test.
     """
-    scc_dag, graded_complex = _flow_grading(stg.complex(), stg.digraph.adjacencies)
-    indices = _conley_indices(graded_complex)
+    scc_dag, graded_complex, indices = _flow_indices(stg)
     morse_graph = _morse_graph_from_indices(stg, scc_dag, graded_complex, indices, prune_grad)
     return morse_graph, graded_complex
+
+
+def ConleyMorseSetsFromSTG(stg, prune_grad=True):
+    """Return a dictionary mapping each retained SCC grade to a frozenset of top cells.
+
+    Keys are the vertex IDs of ConleyMorseGraphFromSTG for the same transitions.
+    The cell IDs belong to the padded blowup grid. This skips computing the
+    reachability order and reduced arrows between Morse sets.
+
+    Pass prune_grad=False for a union of transitions on a common grid when
+    there is no single wall labelling for the gradient test.
+    """
+    dag, grading, indices = _flow_indices(stg)
+    sets = _morse_sets_from_indices(stg, dag, grading, indices, prune_grad)
+    return {grade: frozenset(cells) for grade, cells in sets.items()}

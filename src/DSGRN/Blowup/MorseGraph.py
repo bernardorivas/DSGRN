@@ -9,8 +9,14 @@ def MorseGraph(stg, scc_dag, graded_complex, connection_matrix, prune_grad=True)
     return _morse_graph_from_indices(stg, scc_dag, graded_complex, connection_matrix.count(), prune_grad)
 
 
-def _morse_graph_from_indices(stg, scc_dag, graded_complex, conley_indices, prune_grad):
-    """Use the SCC reachability order for arrows and the Conley ranks for labels."""
+def _morse_sets_from_indices(stg, scc_dag, graded_complex, conley_indices, prune_grad):
+    """Group the top cells by grade and retain the non-fringe Morse sets."""
+    fringe_node_grade = graded_complex.value(stg.complex().size() - 1)
+    grading_cells = defaultdict(set)
+    for cell in stg.digraph.vertices():
+        grade = graded_complex.value(cell)
+        if grade != fringe_node_grade:
+            grading_cells[grade].add(cell)
 
     def nontrivial_scc(v):
         """Check if the SCC with grading v is nontrivial"""
@@ -23,21 +29,26 @@ def _morse_graph_from_indices(stg, scc_dag, graded_complex, conley_indices, prun
         # If prune_gradient is False check for multiple cells or self edge in SCC
         if not prune_grad:
             return len(scc_v) > 1 or any(c in stg.digraph.adjacencies(c) for c in scc_v)
-        # Check if there are common gradient directions
-        common_grad_dirs = set()
+        # Keep a zero-index component if no gradient axis is common to all cells.
+        common_grad_dirs = None
         for cell in scc_v:
-            # Get gradient directions for cell
             cc_cell = stg.blowup2cubical(cell)
             grad_dirs = stg.gradient_directions(cc_cell)
-            # Initialize common_grad_dirs
-            if not common_grad_dirs:
-                common_grad_dirs.update(grad_dirs)
-            # Intersect with previous gradient directions
-            common_grad_dirs.intersection_update(grad_dirs)
-            # Nontrivial if no common gradient directions
+            if common_grad_dirs is None:
+                common_grad_dirs = set(grad_dirs)
+            else:
+                common_grad_dirs.intersection_update(grad_dirs)
             if not common_grad_dirs:
                 return True
         return False
+
+    return {v: grading_cells[v] for v in scc_dag.vertices() if nontrivial_scc(v)}
+
+
+def _morse_graph_from_indices(stg, scc_dag, graded_complex, conley_indices, prune_grad):
+    """Use the SCC reachability order for arrows and the Conley ranks for labels."""
+    grading_cells = _morse_sets_from_indices(stg, scc_dag, graded_complex, conley_indices, prune_grad)
+    morse_graph_verts = grading_cells.keys()
 
     def vertex_rank(v):
         """Return how many levels down of descendents of v there are"""
@@ -52,20 +63,9 @@ def _morse_graph_from_indices(stg, scc_dag, graded_complex, conley_indices, prun
         """Vertex label for Morse graph"""
         return [vertex_indices[v], num_cells[v], tuple(conley_indices.get(v, zero_index))]
 
-    # Get the grading value for fringe cells
-    fringe_node_grade = graded_complex.value(stg.complex().size() - 1)
-    # Get sets of cells with the same grading (same SCC)
-    grading_cells = defaultdict(set)
-    for cell in stg.digraph.vertices():
-        val = graded_complex.value(cell)
-        if val == fringe_node_grade:
-            continue
-        grading_cells[val].add(cell)
     # Get the cell complex dimension
     dim = graded_complex.complex().dimension()
     zero_index = (0,) * (dim + 1)
-    # Get the Morse graph vertices
-    morse_graph_verts = set([v for v in scc_dag.vertices() if nontrivial_scc(v)])
     # Get strict descendants of Morse graph vertices
     descendant_lists = {}
     for v in morse_graph_verts:
