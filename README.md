@@ -41,6 +41,31 @@ Alternatively, you can clone the GitHub repository and install with:
 
 ## Usage
 
+### Continuous parameters
+
+This checkout supports locating a named switching parameter, drawing points in selected parameter nodes, and screening nodes under constraints. Install the checkout to use these functions. The following example fixes a twofold change at the self-edge of X and independently locates every draw.
+
+```python
+import DSGRN as D
+
+net = D.Network("X : (X)(~Y)\nY : (X)(Y)", edge_blowup="none")
+pg = D.ParameterGraph(net)
+rules = [dict(left="U[X->X]", op="=", factor=2, right="L[X->X]")]
+batch = D.sample_parameters(pg, [49, 50], mode="random", count=8, seed=17, constraints=rules)
+for draw in batch["samples"]:
+    assert D.locate_parameter(pg, draw["values"]) == draw["id"]
+
+limits = D.parameter_ranges(pg, 49, constraints=rules)
+raw = D.ParameterSampler(net).sample(pg.parameter(49))
+assert D.locate_parameter(pg, raw) == 49
+```
+
+`parameter_names(pg)` lists the positive coordinates in native order. A constraint compares `left` to `factor` times `right` with `=`, `<`, `>`, `<=` or `>=`. Omit `right` to compare to a constant. The defaults are `lower=0.01`, `upper=100` and `margin=0`. Each strict native comparison requires a log ratio greater than the margin. Lookup rejects relative gaps at or below 1e-12. Essential flags are honored. Boolean tables do not define a continuous model through this interface.
+
+For pure products, `mode="representative"` returns an interior witness per verified ID up to `count`. Use `screen` for feasibility, `random` to balance IDs, `volume` to target uniform log volume on the selected union, or `pair` for nearby points across a common face. The random walks are approximate and may be correlated. Coordinate ranges are numerical infima and suprema. Networks with sums support lookup and numerical searches in representative, random and screen modes. These searches provide witnesses without a prescribed distribution. Failed searches remain unresolved. The result separates compatible, excluded and unresolved indices. Every returned point is independently checked against the parameter graph.
+
+### Checking the installation
+
 To check if DSGRN is installed do
 
 ```python,test
